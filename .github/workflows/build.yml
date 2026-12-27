@@ -1,0 +1,102 @@
+name: Build Pocket TTS benchmark APK
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'lokmat-pocket-benchmark.zip'
+      - '.github/workflows/build.yml'
+      - 'native/**'
+      - 'app/**'
+      - 'scripts/**'
+      - '*.gradle'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locate project
+        shell: bash
+        run: |
+          if [ -f lokmat-pocket-benchmark.zip ]; then
+            mkdir -p build-src; unzip -q -o lokmat-pocket-benchmark.zip -d build-src
+          else
+            mkdir -p build-src
+            cp -r app native scripts build.gradle settings.gradle build-src/
+          fi
+          test -f build-src/native/Cargo.toml
+          test -f build-src/app/build.gradle
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Set up Rust and Android NDK
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+          NDK="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          test -f "$NDK/source.properties"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          cmake --version
+          test -d "$ANDROID_HOME/platforms/android-35"
+      - name: Download official model packs
+        run: python3 build-src/scripts/prepare_models.py
+      - name: Native CPU smoke test with both genuine models
+        working-directory: build-src/native
+        env:
+          RAYON_NUM_THREADS: '2'
+        run: cargo run --release --bin smoke -- ../app/src/main/assets/models/18m ../app/src/main/assets/models/7m
+      - name: Compile ARM64 inference library
+        working-directory: build-src/native
+        env:
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: '-C target-cpu=generic -C link-arg=-Wl,-z,max-page-size=16384'
+        run: |
+          # Force CMake dependencies (SentencePiece) to use the same ARM64 NDK.
+          cat > "$RUNNER_TEMP/pocket-android.cmake" <<CMAKE
+          set(ANDROID_ABI arm64-v8a CACHE STRING "" FORCE)
+          set(ANDROID_PLATFORM android-26 CACHE STRING "" FORCE)
+          include("$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake")
+          CMAKE
+          export CMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/pocket-android.cmake"
+          export CXXSTDLIB=c++_shared
+          cargo ndk -t arm64-v8a -p 26 -o ../app/src/main/jniLibs build --release --lib
+          LIB=../app/src/main/jniLibs/arm64-v8a/liblokmat_pocket.so
+          test -s "$LIB"
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          "$TOOLCHAIN/bin/llvm-readelf" -d "$LIB"
+          if "$TOOLCHAIN/bin/llvm-readelf" -d "$LIB" | grep -q 'libc++_shared.so'; then
+            cp "$TOOLCHAIN/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$(dirname "$LIB")/"
+          fi
+      - name: Build Android APK
+        working-directory: build-src
+        run: gradle --no-daemon :app:assembleDebug
+      - name: Verify models and native libraries packaged
+        working-directory: build-src
+        run: |
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('app/build/outputs/apk/debug/app-debug.apk') as z:
+              for model in ['18m','7m']:
+                  for f in ['model.safetensors','config.yaml','tokenizer.model','alba.safetensors']:
+                      assert z.getinfo(f'assets/models/{model}/{f}').file_size>0
+              assert z.getinfo('lib/arm64-v8a/liblokmat_pocket.so').file_size>0
+              assert z.getinfo('lib/arm64-v8a/libjnidispatch.so').file_size>0
+              print('APK verified')
+          PY
+          cp app/build/outputs/apk/debug/app-debug.apk lokmat-pocket-benchmark.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lokmat-pocket-benchmark-apk
+          path: |
+            build-src/lokmat-pocket-benchmark.apk
+            build-src/app/src/main/assets/models/manifest.json
+          compression-level: 0
+          if-no-files-found: error
